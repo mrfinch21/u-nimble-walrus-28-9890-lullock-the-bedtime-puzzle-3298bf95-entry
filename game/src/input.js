@@ -1,53 +1,68 @@
-// Keyboard and pointer input. Held keys give a steering direction; one-shot presses (start or
-// restart, pause) are queued as bit flags and taken once by the loop, so a press between two
-// frames is never lost and never counted twice.
+// Input: the pointer and the keyboard, translated into canvas coordinates and into
+// the few actions Lullock has — begin, turn, confirm. Dragging is the whole game:
+// the pointer's angle around the dial centre is what turns it.
+
+import { FIELD } from './config.js';
 
 export const ACTION_CONFIRM = 1;
-export const ACTION_PAUSE = 2;
+export const ACTION_LEFT = 2;
+export const ACTION_RIGHT = 4;
 
-const LEFT = new Set(['ArrowLeft', 'KeyA']);
-const RIGHT = new Set(['ArrowRight', 'KeyD']);
-const CONFIRM = new Set(['Space', 'Enter']);
-const PAUSE = new Set(['KeyP', 'Escape']);
+export function createInput(canvas) {
+  const keys = new Set();
+  let queue = 0;
+  let pointer = { x: 0, y: 0, down: false };
 
-export function createInput(target) {
-  let left = false;
-  let right = false;
-  let actions = 0;
+  function toCanvas(event) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: ((event.clientX - rect.left) / rect.width) * FIELD.width,
+      y: ((event.clientY - rect.top) / rect.height) * FIELD.height,
+    };
+  }
+
+  canvas.addEventListener('pointerdown', (event) => {
+    canvas.setPointerCapture(event.pointerId);
+    pointer = { ...toCanvas(event), down: true };
+    queue |= ACTION_CONFIRM;
+  });
+  canvas.addEventListener('pointermove', (event) => {
+    if (pointer.down) pointer = { ...toCanvas(event), down: true };
+  });
+  canvas.addEventListener('pointerup', () => {
+    pointer.down = false;
+  });
+  canvas.addEventListener('pointercancel', () => {
+    pointer.down = false;
+  });
 
   window.addEventListener('keydown', (event) => {
-    if (LEFT.has(event.code)) left = true;
-    else if (RIGHT.has(event.code)) right = true;
-    else if (CONFIRM.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_CONFIRM;
-    } else if (PAUSE.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_PAUSE;
-    } else return;
-    event.preventDefault();
+    if (event.repeat) return;
+    keys.add(event.code);
+    if (event.code === 'Space' || event.code === 'Enter') queue |= ACTION_CONFIRM;
   });
   window.addEventListener('keyup', (event) => {
-    if (LEFT.has(event.code)) left = false;
-    else if (RIGHT.has(event.code)) right = false;
-  });
-  // A key released while the tab is hidden never sends keyup: let go of everything on blur.
-  window.addEventListener('blur', () => {
-    left = false;
-    right = false;
-  });
-  target.addEventListener('pointerdown', () => {
-    actions |= ACTION_CONFIRM;
+    keys.delete(event.code);
   });
 
-  return {
-    /** -1 for left, 1 for right, 0 for neither or both. */
-    direction() {
-      return (right ? 1 : 0) - (left ? 1 : 0);
-    },
-    /** The one-shot presses since the last call, as ACTION_* flags. */
-    takeActions() {
-      const taken = actions;
-      actions = 0;
-      return taken;
-    },
-  };
+  function direction() {
+    let d = 0;
+    if (keys.has('ArrowLeft') || keys.has('KeyA')) d -= 1;
+    if (keys.has('ArrowRight') || keys.has('KeyD')) d += 1;
+    return d;
+  }
+
+  /** The actions queued since the last call, then cleared. */
+  function takeActions() {
+    const actions = queue;
+    queue = 0;
+    return actions;
+  }
+
+  /** The pointer's current canvas position and whether it is held down. */
+  function readPointer() {
+    return pointer;
+  }
+
+  return { takeActions, readPointer, direction };
 }

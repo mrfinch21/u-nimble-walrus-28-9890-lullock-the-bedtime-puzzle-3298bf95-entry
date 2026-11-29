@@ -1,141 +1,154 @@
-// Drawing only: the world's state and the current screen in, pixels out. The 1280x720 playfield
-// is scaled to fit the window and centred, the margin filled with the backdrop colour. Flat
-// rectangles and circles, canvas text for the HUD and the panels. Text that holds a number is
-// rebuilt only when the number changes, so a frame allocates nothing.
-import { FIELD, FONT, LIVES, PALETTE } from './config.js';
-import { KIND_COIN } from './world.js';
+// The renderer: one canvas, one painter. It draws the sky, the moon dial with its
+// sockets and star pieces, the hint line, and the breathing cue over the top. The
+// title screen is the same scene with its words on it — the session never leaves
+// the night sky it started in.
+
+import { DIAL, FIELD, FONT, FONT_UI, PALETTE } from './config.js';
+import { pieceAngle } from './puzzle.js';
+import { drawBreath } from './breath.js';
+import { drawMoon, drawSky } from './sky.js';
 
 export const SCREEN_TITLE = 'title';
 export const SCREEN_PLAY = 'play';
-export const SCREEN_PAUSED = 'paused';
-export const SCREEN_OVER = 'over';
 
-/** The panel's width; its height grows with its lines: room for the title, the lines and the prompt. */
-const PANEL = { width: 600, top: 134, line: 34, bottom: 70 };
-const LIFE_SIZE = 20;
-const LIFE_GAP = 8;
+const TAU = Math.PI * 2;
 
-function cachedLabel(prefix) {
-  let value = -1;
-  let text = '';
-  return function label(next) {
-    if (next !== value) {
-      value = next;
-      text = prefix + next;
-    }
-    return text;
-  };
+/** A five-pointed star path, centred on (x, y), pointing up. */
+function starPath(ctx, x, y, outer, inner) {
+  ctx.beginPath();
+  for (let i = 0; i < 10; i += 1) {
+    const r = i % 2 === 0 ? outer : inner;
+    const a = -Math.PI / 2 + (i * Math.PI) / 5;
+    const px = x + Math.cos(a) * r;
+    const py = y + Math.sin(a) * r;
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
 }
 
 export function createRenderer(canvas) {
-  const context = canvas.getContext('2d');
-  const view = { scale: 1, x: 0, y: 0 };
-  const scoreLabel = cachedLabel('Score ');
-  const levelLabel = cachedLabel('Level ');
-  const finalLabel = cachedLabel('Score ');
-  const bestLabel = cachedLabel('Best ');
+  const ctx = canvas.getContext('2d');
+  const scale = { x: 1, y: 1 };
 
   function resize() {
-    const ratio = window.devicePixelRatio || 1;
-    const width = Math.round(window.innerWidth * ratio);
-    const height = Math.round(window.innerHeight * ratio);
-    canvas.width = width;
-    canvas.height = height;
-    view.scale = Math.min(width / FIELD.width, height / FIELD.height);
-    view.x = (width - FIELD.width * view.scale) / 2;
-    view.y = (height - FIELD.height * view.scale) / 2;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    canvas.width = FIELD.width * dpr;
+    canvas.height = FIELD.height * dpr;
+    scale.x = canvas.width / FIELD.width;
+    scale.y = canvas.height / FIELD.height;
   }
 
-  const fonts = new Map();
-  function text(value, x, y, size, color, align) {
-    if (!fonts.has(size)) fonts.set(size, `${size}px ${FONT}`);
-    context.font = fonts.get(size);
-    context.fillStyle = color;
-    context.textAlign = align;
-    context.fillText(value, x, y);
-  }
-
-  function drawField(state) {
-    context.fillStyle = PALETTE.sky;
-    context.fillRect(0, 0, FIELD.width, FIELD.height);
-    context.fillStyle = PALETTE.ground;
-    context.fillRect(0, FIELD.groundY, FIELD.width, FIELD.height - FIELD.groundY);
-
-    const items = state.items;
-    for (let index = 0; index < items.length; index += 1) {
-      const item = items[index];
-      if (!item.active) continue;
-      if (item.kind === KIND_COIN) {
-        context.fillStyle = PALETTE.coin;
-        context.beginPath();
-        context.arc(item.x + item.width / 2, item.y + item.height / 2, item.width / 2, 0, Math.PI * 2);
-        context.fill();
-      } else {
-        context.fillStyle = PALETTE.block;
-        context.fillRect(item.x, item.y, item.width, item.height);
-      }
-    }
-
-    const player = state.player;
-    // Blink while invulnerable after a hit: hidden on every other tenth of a second.
-    if (player.invulnerable === 0 || Math.floor(player.invulnerable * 10) % 2 === 1) {
-      context.fillStyle = PALETTE.player;
-      context.fillRect(player.x, player.y, player.width, player.height);
+  function drawSockets(puzzle) {
+    for (const piece of puzzle.pieces) {
+      if (piece.settled) continue;
+      const x = DIAL.x + Math.sin(piece.home) * DIAL.ringRadius;
+      const y = DIAL.y - Math.cos(piece.home) * DIAL.ringRadius;
+      ctx.strokeStyle = 'rgba(201, 168, 106, 0.4)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(x, y, DIAL.pieceRadius + 6, 0, TAU);
+      ctx.stroke();
     }
   }
 
-  function drawHud(state) {
-    context.textBaseline = 'top';
-    text(scoreLabel(state.score), 24, 20, 28, PALETTE.text, 'left');
-    text(levelLabel(state.level), FIELD.width / 2, 20, 28, PALETTE.text, 'center');
-    const firstLife = FIELD.width - 24 - LIVES * (LIFE_SIZE + LIFE_GAP) + LIFE_GAP;
-    text('Lives', firstLife - 12, 20, 28, PALETTE.text, 'right');
-    for (let life = 0; life < LIVES; life += 1) {
-      context.fillStyle = life < state.lives ? PALETTE.player : PALETTE.ground;
-      context.fillRect(firstLife + life * (LIFE_SIZE + LIFE_GAP), 24, LIFE_SIZE, LIFE_SIZE);
+  function drawPiece(puzzle, piece) {
+    const angle = pieceAngle(puzzle, piece);
+    const x = DIAL.x + Math.sin(angle) * DIAL.ringRadius;
+    const y = DIAL.y - Math.cos(angle) * DIAL.ringRadius;
+    if (piece.settled && piece.glow > 0) {
+      ctx.save();
+      ctx.shadowColor = PALETTE.starSettled;
+      ctx.shadowBlur = 26 * piece.glow;
+      starPath(ctx, x, y, DIAL.pieceRadius, DIAL.pieceRadius * 0.45);
+      ctx.fillStyle = PALETTE.starSettled;
+      ctx.fill();
+      ctx.restore();
+    } else {
+      starPath(ctx, x, y, DIAL.pieceRadius, DIAL.pieceRadius * 0.45);
+      ctx.fillStyle = PALETTE.star;
+      ctx.fill();
     }
+    // A small dark heart, so the star reads as a piece, not a blob of light.
+    ctx.fillStyle = 'rgba(74, 50, 32, 0.55)';
+    ctx.beginPath();
+    ctx.arc(x, y, 5, 0, TAU);
+    ctx.fill();
   }
 
-  function drawPanel(title, lines, prompt) {
-    const height = PANEL.top + lines.length * PANEL.line + PANEL.bottom;
-    const x = (FIELD.width - PANEL.width) / 2;
-    const y = (FIELD.height - height) / 2;
-    context.fillStyle = PALETTE.panel;
-    context.fillRect(x, y, PANEL.width, height);
-    context.textBaseline = 'alphabetic';
-    text(title, FIELD.width / 2, y + 78, 48, PALETTE.text, 'center');
-    for (let index = 0; index < lines.length; index += 1) {
-      text(lines[index], FIELD.width / 2, y + PANEL.top + index * PANEL.line, 22, PALETTE.muted, 'center');
+  function drawDial(puzzle) {
+    // The wooden ring the pieces ride on.
+    ctx.strokeStyle = PALETTE.wood;
+    ctx.lineWidth = 26;
+    ctx.beginPath();
+    ctx.arc(DIAL.x, DIAL.y, DIAL.ringRadius, 0, TAU);
+    ctx.stroke();
+    ctx.strokeStyle = PALETTE.woodDark;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(DIAL.x, DIAL.y, DIAL.ringRadius - 14, 0, TAU);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(DIAL.x, DIAL.y, DIAL.ringRadius + 14, 0, TAU);
+    ctx.stroke();
+    // Brass ticks around the ring, one per piece's home.
+    for (const piece of puzzle.pieces) {
+      const x1 = DIAL.x + Math.sin(piece.home) * (DIAL.ringRadius - 20);
+      const y1 = DIAL.y - Math.cos(piece.home) * (DIAL.ringRadius - 20);
+      const x2 = DIAL.x + Math.sin(piece.home) * (DIAL.ringRadius + 20);
+      const y2 = DIAL.y - Math.cos(piece.home) * (DIAL.ringRadius + 20);
+      ctx.strokeStyle = PALETTE.brass;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
     }
-    text(prompt, FIELD.width / 2, y + height - 40, 24, PALETTE.coin, 'center');
+    drawSockets(puzzle);
+    for (const piece of puzzle.pieces) drawPiece(puzzle, piece);
+    // The dial's hub: a small crescent, the handle the eye rests on.
+    ctx.fillStyle = PALETTE.moon;
+    ctx.beginPath();
+    ctx.arc(DIAL.x, DIAL.y, 34, 0, TAU);
+    ctx.fill();
+    ctx.fillStyle = PALETTE.nightTop;
+    ctx.beginPath();
+    ctx.arc(DIAL.x + 12, DIAL.y - 6, 30, 0, TAU);
+    ctx.fill();
   }
 
-  const TITLE_LINES = ['Dodge the red blocks. Catch the gold coins.', 'Move with ← → or A D.  Pause with P.', ''];
-  const PAUSED_LINES = ['The blocks will wait for you.'];
-  const OVER_LINES = ['', ''];
+  function draw(state) {
+    ctx.setTransform(scale.x, 0, 0, scale.y, 0, 0);
+    const { stars, puzzle, calm, screen, breath, time } = state;
+    drawSky(ctx, stars, calm, time);
+    drawMoon(ctx, DIAL.x, DIAL.y, DIAL.moonRadius, calm);
+    drawDial(puzzle);
 
-  /** Paint one frame: the field, then the HUD or a panel for the screen the game is on. */
-  function draw(state, screen, best) {
-    context.setTransform(1, 0, 0, 1, 0, 0);
-    context.fillStyle = PALETTE.backdrop;
-    context.fillRect(0, 0, canvas.width, canvas.height);
-    context.setTransform(view.scale, 0, 0, view.scale, view.x, view.y);
-    drawField(state);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
     if (screen === SCREEN_TITLE) {
-      TITLE_LINES[2] = bestLabel(best);
-      drawPanel('Block Dodger', TITLE_LINES, 'Press Space or click to start');
-      return;
+      ctx.fillStyle = PALETTE.text;
+      ctx.font = `64px ${FONT}`;
+      ctx.fillText('Lullock', FIELD.width / 2, 92);
+      ctx.fillStyle = PALETTE.muted;
+      ctx.font = `20px ${FONT_UI}`;
+      ctx.fillText('Turn the moon dial, slowly. Settle all eight stars. Then breathe.', FIELD.width / 2, 138);
+      ctx.fillStyle = PALETTE.star;
+      ctx.font = `italic 22px ${FONT}`;
+      ctx.fillText('Tap to begin', FIELD.width / 2, 668);
+    } else {
+      const settled = puzzle.settledCount;
+      ctx.fillStyle = PALETTE.muted;
+      ctx.globalAlpha = Math.max(0, 0.9 - calm * 0.7);
+      ctx.font = `18px ${FONT_UI}`;
+      if (settled === 0) ctx.fillText('Drag the dial, gently — or use the arrow keys', FIELD.width / 2, 668);
+      else if (settled < DIAL.pieces) ctx.fillText(`${settled} of ${DIAL.pieces} stars home — no hurry`, FIELD.width / 2, 668);
+      ctx.globalAlpha = 1;
     }
-    drawHud(state);
-    if (screen === SCREEN_PAUSED) drawPanel('Paused', PAUSED_LINES, 'Press P to resume');
-    else if (screen === SCREEN_OVER) {
-      OVER_LINES[0] = finalLabel(state.score);
-      OVER_LINES[1] = bestLabel(best);
-      drawPanel('Game over', OVER_LINES, 'Press Space or click to play again');
-    }
+    drawBreath(ctx, breath);
   }
 
   resize();
   window.addEventListener('resize', resize);
-  return { draw };
+  return { draw, resize };
 }

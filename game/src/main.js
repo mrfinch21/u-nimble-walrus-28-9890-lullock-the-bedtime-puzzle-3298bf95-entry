@@ -1,17 +1,22 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s steps
-// (several in a slow frame, none in a fast one), and the renderer paints what is there. The game
-// moves between four screens: title, play, paused and game over.
+// Boot and the one loop: input is read every frame, the session advances in fixed
+// 1/60 s steps, and the renderer paints what is there. The session moves through
+// three screens — title, play, and the breathing cue that closes it — and then,
+// with one tap, it begins again.
 //
-// ?seed=N fixes the falling pattern. ?shot=start|play|end (with &seed=N) stages that scene
-// instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
-import { BEST_KEY, LIVES, STEP } from './config.js';
+// ?seed=N fixes the sky and the pieces' scatter. ?shot=start|mid|end (with
+// &seed=N) stages that scene instead of running the loop, paints it twice and
+// sets window.__shotReady for a screenshot.
+import { CALM, DIAL, STEP } from './config.js';
 import { createRandom } from './random.js';
-import { createWorld, EVENT_HIT, EVENT_OVER } from './world.js';
-import { ACTION_CONFIRM, ACTION_PAUSE, createInput } from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+import { createAudio } from './audio.js';
+import { createBreath, startBreath, stepBreath } from './breath.js';
+import { ACTION_CONFIRM, createInput } from './input.js';
+import { beginDrag, createPuzzle, dragTo, endDrag, nudge, resetPuzzle, stepPuzzle } from './puzzle.js';
+import { createRenderer, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
 import { stageShot } from './shots.js';
+import { makeStars } from './sky.js';
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
+/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped. */
 const MAX_FRAME = 0.25;
 
 const params = new URLSearchParams(window.location.search);
@@ -21,30 +26,28 @@ const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() 
 
 const canvas = document.getElementById('game');
 const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
+const random = createRandom(seed);
+const audio = createAudio();
+const session = {
+  stars: makeStars(random, 150),
+  puzzle: createPuzzle(random),
+  breath: createBreath(),
+  screen: SCREEN_TITLE,
+  /** 0 at dusk, 1 at deep night: eases toward the settled share, never jumps. */
+  calm: 0,
+  time: 0,
+};
 const renderer = createRenderer(canvas);
 
-function readBest() {
-  try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
-  }
-}
-
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
-  }
-}
+/** The live session, for playtests over CDP: state, progress and the breathing cue. */
+window.__lullock = session;
 
 function runShot(name) {
-  const scene = stageShot(name, world);
+  const screen = stageShot(name, session);
+  session.screen = screen;
   let painted = 0;
   function paint() {
-    renderer.draw(world.state, scene.screen, scene.best);
+    renderer.draw(session);
     painted += 1;
     if (painted < 2) requestAnimationFrame(paint);
     else window.__shotReady = true;
@@ -54,79 +57,87 @@ function runShot(name) {
 
 function runGame() {
   const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let best = readBest();
   let accumulator = 0;
   let last = performance.now();
+  let wasDown = false;
+  let announcedSettled = -1;
 
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
   function announce(message) {
     status.textContent = message;
   }
 
-  function startGame() {
-    world.reset();
-    accumulator = 0;
-    screen = SCREEN_PLAY;
-    announce(`Playing. ${LIVES} lives.`);
+  function beginSession() {
+    audio.start();
+    session.screen = SCREEN_PLAY;
+    announce('Playing. Drag the dial, gently.');
   }
 
-  function endGame() {
-    screen = SCREEN_OVER;
-    if (world.state.score > best) {
-      best = world.state.score;
-      saveBest(best);
-    }
-    announce(`Game over. Score ${world.state.score}. Best ${best}.`);
+  function restartSession() {
+    resetPuzzle(session.puzzle, random);
+    session.breath = createBreath();
+    session.calm = 0;
+    session.screen = SCREEN_PLAY;
+    announcedSettled = -1;
+    announce('Playing again. Drag the dial, gently.');
   }
 
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
+  function step(dt) {
+    const pointer = input.readPointer();
+    const dir = input.direction();
+    if (session.screen === SCREEN_PLAY) {
+      if (pointer.down && !wasDown) beginDrag(session.puzzle, pointer.x, pointer.y);
+      if (pointer.down) dragTo(session.puzzle, pointer.x, pointer.y);
+      if (!pointer.down && wasDown) endDrag(session.puzzle);
+      if (dir !== 0) nudge(session.puzzle, dir, dt);
+      const settledNow = stepPuzzle(session.puzzle, dt);
+      for (const piece of settledNow) {
+        audio.chime(piece.index);
+        announce(`${session.puzzle.settledCount} of ${DIAL.pieces} stars home.`);
+      }
+      if (session.puzzle.settledCount === DIAL.pieces && session.breath.phase === 'idle') {
+        startBreath(session.breath);
+        announce('All eight stars home. Breathe with the ring.');
+      }
     }
-  }
+    wasDown = pointer.down;
 
-  function step() {
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, 0, true);
-      return;
+    // The dimming eases toward the settled share: the sky darkens star by star.
+    const target = session.puzzle.settledCount / DIAL.pieces;
+    session.calm += (target - session.calm) * CALM.ease;
+    if (Math.abs(target - session.calm) < 0.0005) session.calm = target;
+    audio.setCalm(session.calm);
+
+    const breathEvent = stepBreath(session.breath, dt);
+    if (breathEvent === 'breath') audio.breathTone(session.breath.swell);
+    if (session.breath.phase === 'done' && announcedSettled !== -2) {
+      announcedSettled = -2;
+      announce('Goodnight. Tap anywhere to play again.');
     }
-    const events = world.step(STEP, input.direction(), false);
-    if (events & EVENT_OVER) endGame();
-    else if (events & EVENT_HIT) announce(world.state.lives === 1 ? 'Hit. 1 life left.' : `Hit. ${world.state.lives} lives left.`);
+    session.time += dt;
   }
 
   function frame(now) {
     requestAnimationFrame(frame);
     accumulator += Math.min((now - last) / 1000, MAX_FRAME);
     last = now;
-    handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
-        accumulator -= STEP;
-      }
-    } else {
-      accumulator = 0;
+    const actions = input.takeActions();
+    if (actions & ACTION_CONFIRM) {
+      if (session.screen === SCREEN_TITLE) beginSession();
+      else if (session.breath.phase === 'done') restartSession();
     }
-    renderer.draw(world.state, screen, best);
+    while (accumulator >= STEP) {
+      step(STEP);
+      accumulator -= STEP;
+    }
+    renderer.draw(session);
   }
 
-  // Leaving the tab pauses a running game rather than letting blocks fall unseen.
+  // Leaving the tab rests the session: the dial's spin is dropped, not replayed.
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    }
+    if (document.hidden) session.puzzle.spin = 0;
   });
 
-  announce('Block Dodger. Press Space or click to start.');
+  announce('Lullock. Tap to begin.');
   requestAnimationFrame(frame);
 }
 
